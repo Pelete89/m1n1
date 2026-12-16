@@ -1,6 +1,4 @@
-# m1n1: an experimentation playground for Apple Silicon
-
-(And to some extent a Linux bootloader)
+# m1n1: A bootloader and experimentation playground for Apple Silicon
 
 ## Building
 
@@ -22,7 +20,7 @@ Building on ARM64 macOS is supported with clang and LLVM; you need to use Homebr
 install the required dependencies:
 
 ```shell
-$ brew install llvm
+$ brew install llvm lld
 ```
 
 After that, just type `make`.
@@ -41,7 +39,7 @@ $ docker-compose run m1n1 make
 
 ## Usage
 
-Our [wiki](https://github.com/AsahiLinux/docs/wiki/m1n1%3AUser-Guide) has more information on how to
+Our [wiki](https://asahilinux.org/docs/sw/m1n1-user-guide/) has more information on how to
 use m1n1.
 
 To install on an OS container based on macOS <12.1, use `m1n1.macho`:

@@ -17,7 +17,7 @@ parser.add_argument('boot_args', default=[], nargs="*")
 args = parser.parse_args()
 
 from m1n1.setup import *
-from m1n1.tgtypes import BootArgs
+from m1n1.tgtypes import BootArgs_r1, BootArgs_r2, BootArgs_r3
 from m1n1.macho import MachO
 from m1n1 import asm
 
@@ -72,20 +72,32 @@ if not args.no_sepfw:
         p.memcpy8(image_addr + preoslog_off, preoslog_start, preoslog_size)
         u.adt["chosen"]["memory-map"].preoslog = (new_base + preoslog_off, preoslog_size)
 
-for name in ("mtp", "aop"):
-    if name in u.adt["/arm-io"]:
-        iop = u.adt[f"/arm-io/{name}"]
-        nub = u.adt[f"/arm-io/{name}/iop-{name}-nub"]
-        if iop.segment_names.endswith(";__OS_LOG"):
-            iop.segment_names = iop.segment_names[:-9]
-            nub.segment_names = nub.segment_names[:-9]
-            iop.segment_ranges = iop.segment_ranges[:-32]
-            nub.segment_ranges = nub.segment_ranges[:-32]
+if args.xnu:
+    def remove_oslog(node):
+        names = node.segment_names.split(";")
+        try:
+            idx = names.index("__OS_LOG")
+        except ValueError:
+            return
+        print(f"Removing __OS_LOG from {node.name}")
+        names = names[:idx] + names[idx + 1:]
+        node.segment_names = ";".join(names)
+        node.segment_ranges = node.segment_ranges[:idx * 32] + node.segment_ranges[32 + idx * 32: ]
+
+    for node in u.adt["/arm-io"]:
+        if hasattr(node, "segment_names"):
+            remove_oslog(node)
+
+        for nub in node:
+            if hasattr(nub, "segment_names"):
+                remove_oslog(nub)
 
 print("Setting secondary CPU RVBARs...")
 
 rvbar = entry & ~0xfff
-for cpu in u.adt["cpus"][1:]:
+for cpu in u.adt["cpus"]:
+    if cpu.state == "running":
+        continue
     addr, size = cpu.cpu_impl_reg
     print(f"  {cpu.name}: [0x{addr:x}] = 0x{rvbar:x}")
     p.write64(addr, rvbar)
@@ -111,7 +123,12 @@ if args.xnu:
     tba.virt_base = 0xfffffe0010000000 + (tba.phys_base & (32 * 1024 * 1024 - 1))
     tba.devtree = u.ba.devtree - u.ba.virt_base + tba.virt_base
 
-iface.writemem(image_addr + bootargs_off, BootArgs.build(tba))
+if tba.revision <= 1:
+    iface.writemem(image_addr + bootargs_off, BootArgs_r1.build(tba))
+elif tba.revision == 2:
+    iface.writemem(image_addr + bootargs_off, BootArgs_r2.build(tba))
+elif tba.revision == 3:
+    iface.writemem(image_addr + bootargs_off, BootArgs_r3.build(tba))
 
 print(f"Copying stub...")
 

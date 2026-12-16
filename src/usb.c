@@ -31,10 +31,30 @@ struct usb_drd_regs {
 #define FMT_DART_MAPPER_PATH "/arm-io/dart-usb%u/mapper-usb%u"
 #define FMT_ATC_PATH         "/arm-io/atc-phy%u"
 #define FMT_DRD_PATH         "/arm-io/usb-drd%u"
-#define FMT_HPM_PATH         "/arm-io/i2c0/hpmBusManager/hpm%u"
+// HPM_PATH string is at most
+// "/arm-io/i2cX" (12) + "/" + hpmBusManagerX (14) + "/" + "hpmX" (4) + '\0'
+#define MAX_HPM_PATH_LEN 40
 
 static tps6598x_irq_state_t tps6598x_irq_state[USB_IODEV_COUNT];
 static bool usb_is_initialized = false;
+
+#define PIPEHANDLER_MUX_CTRL             0x0c
+#define PIPEHANDLER_MUX_CTRL_USB3        0x08
+#define PIPEHANDLER_MUX_CTRL_USB4_TUNNEL 0x11
+#define PIPEHANDLER_MUX_CTRL_DUMMY       0x22
+
+#define PIPEHANDLER_LOCK_REQ 0x10
+#define PIPEHANDLER_LOCK_ACK 0x14
+#define PIPEHANDLER_LOCK_EN  BIT(0)
+
+#define PIPEHANDLER_AON_GEN                     0x1C
+#define PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN BIT(4)
+#define PIPEHANDLER_AON_GEN_DWC3_RESET_N        BIT(0)
+
+#define PIPEHANDLER_NONSELECTED_OVERRIDE 0x20
+#define PIPEHANDLER_NATIVE_RESET         BIT(12)
+#define PIPEHANDLER_DUMMY_PHY_EN         BIT(15)
+#define PIPEHANDLER_NATIVE_POWER_DOWN    GENMASK(3, 0)
 
 static dart_dev_t *usb_dart_init(u32 idx)
 {
@@ -126,10 +146,9 @@ int usb_phy_bringup(u32 idx)
     write32(usb_regs.atc + 0x1c, 0x008c0813);
     write32(usb_regs.atc + 0x00, 0x00000002);
 
-    write32(usb_regs.drd_regs_unk3 + 0x0c, 0x00000002);
-    write32(usb_regs.drd_regs_unk3 + 0x0c, 0x00000022);
-    write32(usb_regs.drd_regs_unk3 + 0x1c, 0x00000021);
-    write32(usb_regs.drd_regs_unk3 + 0x20, 0x00009332);
+    write32(usb_regs.drd_regs_unk3 + PIPEHANDLER_MUX_CTRL, PIPEHANDLER_MUX_CTRL_DUMMY);
+    write32(usb_regs.drd_regs_unk3 + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+    write32(usb_regs.drd_regs_unk3 + PIPEHANDLER_NONSELECTED_OVERRIDE, 0x9332);
 
     return 0;
 }
@@ -237,15 +256,66 @@ void usb_spmi_init(void)
     usb_is_initialized = true;
 }
 
+static int usb_init_i2c(const char *i2c_path)
+{
+    char hpm_path[MAX_HPM_PATH_LEN];
+
+    int node = adt_path_offset(adt, i2c_path);
+    if (node < 0)
+        return 0;
+
+    node = adt_first_child_offset(adt, node);
+    if (node < 0)
+        return 0;
+
+    if (!adt_is_compatible(adt, node, "usbc,manager"))
+        return 0;
+
+    const char *hpm_mngr_name = adt_get_name(adt, node);
+    if (!hpm_mngr_name || strnlen(hpm_mngr_name, 16) >= 16)
+        return 0;
+
+    i2c_dev_t *i2c = i2c_init(i2c_path);
+    if (!i2c) {
+        printf("usb: i2c init failed for %s\n", i2c_path);
+        return -1;
+    }
+
+    ADT_FOREACH_CHILD(adt, node)
+    {
+        const char *name = adt_get_name(adt, node);
+        if (!name || memcmp(name, "hpm", 3) || name[4] != '\0')
+            continue; // unexpected hpm node name
+        u32 idx = name[3] - 30;
+        if (idx >= USB_IODEV_COUNT)
+            continue; // unexpected hpm index
+
+        snprintf(hpm_path, sizeof(hpm_path), "%s/%s/%s", i2c_path, hpm_mngr_name, name);
+
+        tps6598x_dev_t *tps = hpm_init(i2c, hpm_path);
+        if (!tps) {
+            printf("usb: failed to init %s\n", name);
+            continue;
+        }
+
+        if (tps6598x_disable_irqs(tps, &tps6598x_irq_state[idx]))
+            printf("usb: unable to disable IRQ masks for %s\n", name);
+
+        tps6598x_shutdown(tps);
+    }
+
+    i2c_shutdown(i2c);
+
+    return 0;
+}
+
 void usb_init(void)
 {
-    char hpm_path[sizeof(FMT_HPM_PATH)];
-
     if (usb_is_initialized)
         return;
 
     /*
-     * M3 models do not use i2c, but instead SPMI with a new controller.
+     * M3/M4 models do not use i2c, but instead SPMI with a new controller.
      * We can get USB going for now by just bringing up the phys.
      */
     if (adt_path_offset(adt, "/arm-io/nub-spmi-a0/hpm0") > 0) {
@@ -253,29 +323,20 @@ void usb_init(void)
         return;
     }
 
-    i2c_dev_t *i2c = i2c_init("/arm-io/i2c0");
-    if (!i2c) {
-        printf("usb: i2c init failed.\n");
+    /*
+     * A7-A11 uses a custom internal otg controller with the peripheral part
+     * being dwc2.
+     */
+    if (adt_path_offset(adt, "/arm-io/otgphyctrl") > 0 &&
+        adt_path_offset(adt, "/arm-io/usb-complex") > 0) {
+        /* We do not support the custom controller and dwc2 (yet). */
         return;
     }
 
-    for (u32 idx = 0; idx < USB_IODEV_COUNT; ++idx) {
-        snprintf(hpm_path, sizeof(hpm_path), FMT_HPM_PATH, idx);
-        if (adt_path_offset(adt, hpm_path) < 0)
-            continue; // device not present
-        tps6598x_dev_t *tps = hpm_init(i2c, hpm_path);
-        if (!tps) {
-            printf("usb: failed to init hpm%d\n", idx);
-            continue;
-        }
-
-        if (tps6598x_disable_irqs(tps, &tps6598x_irq_state[idx]))
-            printf("usb: unable to disable IRQ masks for hpm%d\n", idx);
-
-        tps6598x_shutdown(tps);
-    }
-
-    i2c_shutdown(i2c);
+    if (adt_is_compatible(adt, 0, "J180dAP") && usb_init_i2c("/arm-io/i2c3") < 0)
+        return;
+    if (usb_init_i2c("/arm-io/i2c0") < 0)
+        return;
 
     for (int idx = 0; idx < USB_IODEV_COUNT; ++idx)
         usb_phy_bringup(idx); /* Fails on missing devices, just continue */
@@ -283,36 +344,77 @@ void usb_init(void)
     usb_is_initialized = true;
 }
 
-void usb_hpm_restore_irqs(bool force)
+void usb_i2c_restore_irqs(const char *i2c_path, bool force)
 {
-    char hpm_path[sizeof(FMT_HPM_PATH)];
+    char hpm_path[MAX_HPM_PATH_LEN];
 
-    i2c_dev_t *i2c = i2c_init("/arm-io/i2c0");
+    int node = adt_path_offset(adt, i2c_path);
+    if (node < 0)
+        return;
+
+    node = adt_first_child_offset(adt, node);
+    if (node < 0)
+        return;
+
+    if (!adt_is_compatible(adt, node, "usbc,manager"))
+        return;
+
+    const char *hpm_mngr_name = adt_get_name(adt, node);
+    if (!hpm_mngr_name || strnlen(hpm_mngr_name, 16) >= 16)
+        return;
+
+    i2c_dev_t *i2c = i2c_init(i2c_path);
     if (!i2c) {
         printf("usb: i2c init failed.\n");
         return;
     }
 
-    for (u32 idx = 0; idx < USB_IODEV_COUNT; ++idx) {
+    ADT_FOREACH_CHILD(adt, node)
+    {
+        const char *name = adt_get_name(adt, node);
+        if (!name || memcmp(name, "hpm", 3) || name[4] != '\0')
+            continue; // unexpected hpm node name
+        u32 idx = name[3] - 30;
+        if (idx >= USB_IODEV_COUNT)
+            continue; // unexpected hpm index
+
         if (iodev_get_usage(IODEV_USB0 + idx) && !force)
             continue;
 
         if (tps6598x_irq_state[idx].valid) {
-            snprintf(hpm_path, sizeof(hpm_path), FMT_HPM_PATH, idx);
-            if (adt_path_offset(adt, hpm_path) < 0)
-                continue; // device not present
+            snprintf(hpm_path, sizeof(hpm_path), "%s/%s/%s", i2c_path, hpm_mngr_name, name);
             tps6598x_dev_t *tps = hpm_init(i2c, hpm_path);
             if (!tps)
                 continue;
 
             if (tps6598x_restore_irqs(tps, &tps6598x_irq_state[idx]))
-                printf("usb: unable to restore IRQ masks for hpm%d\n", idx);
+                printf("usb: unable to restore IRQ masks for %s\n", name);
 
             tps6598x_shutdown(tps);
         }
     }
 
     i2c_shutdown(i2c);
+}
+
+void usb_hpm_restore_irqs(bool force)
+{
+    /*
+     * Do not try to restore irqs on M3/M4 which don't use i2c
+     */
+    if (adt_path_offset(adt, "/arm-io/nub-spmi-a0/hpm0") > 0)
+        return;
+
+    /*
+     * Do not try to restore irqs on A7-A11 which don't use i2c
+     */
+    if (adt_path_offset(adt, "/arm-io/otgphyctrl") > 0 &&
+        adt_path_offset(adt, "/arm-io/usb-complex") > 0)
+        return;
+
+    if (adt_is_compatible(adt, 0, "J180dAP"))
+        usb_i2c_restore_irqs("/arm-io/i2c3", force);
+    usb_i2c_restore_irqs("/arm-io/i2c0", force);
 }
 
 void usb_iodev_init(void)

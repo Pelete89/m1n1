@@ -3,6 +3,8 @@
 #ifndef UTILS_H
 #define UTILS_H
 
+#include "cpu_regs.h"
+#include "soc.h"
 #include "types.h"
 
 #define printf(...) debug_printf(__VA_ARGS__)
@@ -324,9 +326,16 @@ static inline void write64_lo_hi(u64 addr, u64 val)
 #define dma_rmb() sysop("dmb oshld")
 #define dma_wmb() sysop("dmb oshst")
 
+extern u32 board_id, chip_id;
+static inline bool has_ecores(void)
+{
+    return !(chip_id == S5L8960X || chip_id == T7000 || chip_id == T7001 || chip_id == S8000 ||
+             chip_id == S8001 || chip_id == S8003);
+}
+
 static inline int is_ecore(void)
 {
-    return !(mrs(MPIDR_EL1) & (1 << 16));
+    return has_ecores() && !(mrs(MPIDR_EL1) & (1 << 16));
 }
 
 static inline int in_el2(void)
@@ -334,11 +343,36 @@ static inline int in_el2(void)
     return (mrs(CurrentEL) >> 2) == 2;
 }
 
+static inline int in_el3(void)
+{
+    return (mrs(CurrentEL) >> 2) == 3;
+}
+
+static inline int has_el3(void)
+{
+    return !!(mrs(ID_AA64PFR0_EL1) & 0xf000);
+}
+
+static inline int has_el2(void)
+{
+    return !!(mrs(ID_AA64PFR0_EL1) & 0xf00);
+}
+
+static inline bool is_16k(void)
+{
+    return ((mrs(ID_AA64MMFR0_EL1) >> 20) & 0xf) == 0x1;
+}
+
 extern int boot_cpu_idx;
 extern u64 boot_cpu_mpidr;
 static inline int is_boot_cpu(void)
 {
     return boot_cpu_idx == -1 || boot_cpu_mpidr == mrs(MPIDR_EL1);
+}
+
+static inline size_t get_page_size(void)
+{
+    return is_16k() ? 16384 : 4096;
 }
 
 extern char _base[];
@@ -420,6 +454,18 @@ static inline int poll32(u64 addr, u32 mask, u32 target, u32 timeout)
     return -1;
 }
 
+static inline int poll64(u64 addr, u64 mask, u64 target, u32 timeout)
+{
+    while (--timeout > 0) {
+        u32 value = read64(addr) & mask;
+        if (value == target)
+            return 0;
+        udelay(1);
+    }
+
+    return -1;
+}
+
 typedef u64(generic_func)(u64, u64, u64, u64, u64);
 
 struct vector_args {
@@ -429,14 +475,47 @@ struct vector_args {
 };
 
 extern u32 board_id, chip_id;
-extern bool cpufeat_actlr_el2;
+
+enum cpufeat_sleep_mode {
+    SLEEP_NONE,
+    SLEEP_LEGACY,
+    SLEEP_GLOBAL,
+};
+
+enum cpufeat_uncore_version {
+    UNCORE_NONE,
+    UNCORE_V1,
+    UNCORE_V2,
+};
+
+struct midr_part_features {
+    enum cpufeat_sleep_mode sleep_mode;
+    enum cpufeat_uncore_version uncore_version;
+    bool disable_dc_mva;
+    bool acc_cfg;
+    bool cyc_ovrd;
+    bool workaround_cyclone_cache;
+    bool nex_powergating;
+    bool fast_ipi;
+    bool mmu_sprr;
+    bool siq_cfg;
+    bool amx;
+    bool actlr_el2;
+};
+
+extern bool is_mac;
+extern const struct midr_part_features *cpu_features;
 
 extern struct vector_args next_stage;
+extern u64 boot_flags, mem_size_actual;
 
 void cpu_sleep(bool deep) __attribute__((noreturn));
 void deep_wfi(void);
 
 bool is_heap(void *addr);
+bool supports_arch_retention(void);
+bool supports_gxf(void);
+bool supports_pan(void);
 u64 top_of_memory_alloc(size_t size);
 
 #endif

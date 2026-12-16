@@ -398,9 +398,6 @@ static int dt_set_region(void *dt, int sgx, const char *name, const char *path)
     if (fdt_setprop_inplace(dt, node, "reg", reg, sizeof(reg)))
         bail("FDT: GPU: failed to set reg prop for %s\n", path);
 
-    if (fdt_setprop_empty(dt, node, "no-map"))
-        bail("FDT: GPU: failed to set no-map prop for %s\n", path);
-
     return 0;
 }
 
@@ -500,6 +497,23 @@ int dt_set_gpu(void *dt)
     int gpu = fdt_path_offset(dt, "gpu");
     if (gpu < 0) {
         printf("FDT: GPU: gpu alias not found in device tree\n");
+        return 0;
+    }
+
+    /* check for old-style downstream compatibles */
+    bool downstream_dtb = false;
+    downstream_dtb |= fdt_node_check_compatible(dt, gpu, "apple,agx-t8103") == 0;
+    downstream_dtb |= fdt_node_check_compatible(dt, gpu, "apple,agx-t8112") == 0;
+    downstream_dtb |= fdt_node_check_compatible(dt, gpu, "apple,agx-t6000") == 0;
+    downstream_dtb |= fdt_node_check_compatible(dt, gpu, "apple,agx-t6001") == 0;
+    downstream_dtb |= fdt_node_check_compatible(dt, gpu, "apple,agx-t6002") == 0;
+    downstream_dtb |= fdt_node_check_compatible(dt, gpu, "apple,agx-t6020") == 0;
+    downstream_dtb |= fdt_node_check_compatible(dt, gpu, "apple,agx-t6021") == 0;
+    downstream_dtb |= fdt_node_check_compatible(dt, gpu, "apple,agx-t6022") == 0;
+
+    if (!downstream_dtb) {
+        printf("FDT: no old style agx compatible found, disabling GPU node\n");
+        fdt_setprop_string(dt, gpu, "status", "disabled");
         return 0;
     }
 

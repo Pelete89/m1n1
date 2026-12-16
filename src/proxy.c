@@ -116,6 +116,13 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
         case P_SLEEP:
             cpu_sleep(request->args[0]);
             break;
+        case P_EL3_CALL:
+            reply->retval = el3_call((void *)request->args[0], request->args[1], request->args[2],
+                                     request->args[3], request->args[4]);
+            break;
+        case P_GET_CHIPID:
+            reply->retval = chip_id;
+            break;
 
         case P_WRITE64:
             exc_guard = GUARD_SKIP;
@@ -399,7 +406,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             reply->retval = pmgr_power_enable(request->args[0]);
             break;
         case P_PMGR_POWER_DISABLE:
-            reply->retval = pmgr_power_enable(request->args[0]);
+            reply->retval = pmgr_power_disable(request->args[0]);
             break;
         case P_PMGR_ADT_POWER_ENABLE:
             reply->retval = pmgr_adt_power_enable((const char *)request->args[0]);
