@@ -5,6 +5,7 @@
 #include "iodev.h"
 #include "malloc.h"
 #include "memory.h"
+#include "payload.h"
 #include "string.h"
 #include "types.h"
 #include "utils.h"
@@ -44,11 +45,18 @@ static struct {
     bool active;
 } console;
 
+extern u8 _binary_build_bootlogo_48_bin_start[];
 extern u8 _binary_build_bootlogo_128_bin_start[];
 extern u8 _binary_build_bootlogo_256_bin_start[];
 
 extern u8 _binary_build_font_bin_start[];
 extern u8 _binary_build_font_retina_bin_start[];
+
+const struct image logo_48 = {
+    .ptr = (void *)_binary_build_bootlogo_48_bin_start,
+    .width = 48,
+    .height = 48,
+};
 
 const struct image logo_128 = {
     .ptr = (void *)_binary_build_bootlogo_128_bin_start,
@@ -61,6 +69,8 @@ const struct image logo_256 = {
     .width = 256,
     .height = 256,
 };
+
+struct image custom_logo = {};
 
 const struct image *logo;
 struct image orig_logo;
@@ -104,14 +114,42 @@ static inline rgb_t pixel2rgb_30(u32 c)
     return (rgb_t){(c >> 22) & 0xff, (c >> 12) & 0xff, c >> 2};
 }
 
+static inline u32 rgb2pixel_24(rgb_t c)
+{
+    return c.b | (c.g << 8) | (c.r << 16);
+}
+
+static inline rgb_t pixel2rgb_24(u32 c)
+{
+    return (rgb_t){(c >> 16) & 0xff, (c >> 8) & 0xff, c};
+}
+
+static inline u32 rgb2pixel(rgb_t c)
+{
+    if ((cur_boot_args.video.depth & 0xff) == 32) {
+        return rgb2pixel_24(c);
+    } else {
+        return rgb2pixel_30(c);
+    }
+}
+
+static inline rgb_t pixel2rgb(u32 c)
+{
+    if ((cur_boot_args.video.depth & 0xff) == 32) {
+        return pixel2rgb_24(c);
+    } else {
+        return pixel2rgb_30(c);
+    }
+}
+
 static inline void fb_set_pixel(u32 x, u32 y, rgb_t c)
 {
-    fb.ptr[x + y * fb.stride] = rgb2pixel_30(c);
+    fb.ptr[x + y * fb.stride] = rgb2pixel(c);
 }
 
 static inline rgb_t fb_get_pixel(u32 x, u32 y)
 {
-    return pixel2rgb_30(fb.ptr[x + y * fb.stride]);
+    return pixel2rgb(fb.ptr[x + y * fb.stride]);
 }
 
 void fb_blit(u32 x, u32 y, u32 w, u32 h, void *data, u32 stride, pix_fmt_t pix_fmt)
@@ -163,7 +201,7 @@ void fb_fill(u32 x, u32 y, u32 w, u32 h, rgb_t color)
     if (!console.initialized)
         return;
 
-    u32 c = rgb2pixel_30(color);
+    u32 c = rgb2pixel(color);
     for (u32 i = 0; i < h; i++)
         memset32(&fb.ptr[x + (y + i) * fb.stride], c, w * 4);
     fb_update();
@@ -174,7 +212,7 @@ void fb_clear(rgb_t color)
     if (!console.initialized)
         return;
 
-    u32 c = rgb2pixel_30(color);
+    u32 c = rgb2pixel(color);
     memset32(fb.ptr, c, fb.stride * fb.height * 4);
     fb_update();
 }
@@ -367,6 +405,7 @@ void fb_clear_direct(void)
 
 void fb_init(bool clear)
 {
+    void *custom_128, *custom_256;
     fb.hwptr = (void *)cur_boot_args.video.base;
     fb.stride = cur_boot_args.video.stride / 4;
     fb.width = cur_boot_args.video.width;
@@ -381,7 +420,13 @@ void fb_init(bool clear)
     fb.ptr = malloc(fb.size);
     memcpy(fb.ptr, fb.hwptr, fb.size);
 
-    if (cur_boot_args.video.depth & FB_DEPTH_FLAG_RETINA) {
+    // This is the touchbar, make everything tiny
+    if (chip_id == T8012) {
+        logo = &logo_48;
+        console.font.ptr = _binary_build_font_bin_start;
+        console.font.width = 8;
+        console.font.height = 16;
+    } else if (cur_boot_args.video.depth & FB_DEPTH_FLAG_RETINA) {
         logo = &logo_256;
         console.font.ptr = _binary_build_font_retina_bin_start;
         console.font.width = 16;
@@ -393,11 +438,43 @@ void fb_init(bool clear)
         console.font.height = 16;
     }
 
+    console.margin.rows = 2;
+    console.margin.cols = 4;
+    console.cursor.col = 0;
+    console.cursor.row = 0;
+
+    if (fb.height < fb.width) {
+        console.cursor.max_row = (fb.height / console.font.height) - 2 * console.margin.rows;
+        console.cursor.max_col =
+            ((fb.width - logo->width) / 2) / console.font.width - 2 * console.margin.cols;
+    } else { // there aren't much screen real estate for us to waste here
+        console.cursor.max_row = (fb.height / console.font.height);
+        console.cursor.max_col = (fb.width / console.font.width);
+        console.margin.rows = 0;
+        console.margin.cols = 0;
+    }
+
+    console.initialized = true;
+    console.active = false;
+
     if (!orig_logo.ptr) {
         orig_logo = *logo;
         orig_logo.ptr = malloc(orig_logo.width * orig_logo.height * 4);
         fb_unblit_image((fb.width - orig_logo.width) / 2, (fb.height - orig_logo.height) / 2,
                         &orig_logo);
+    }
+
+    if (payload_logo(&custom_128, &custom_256)) {
+        custom_logo = *logo;
+        if (custom_logo.width == 256) {
+            custom_logo.ptr = custom_256;
+            logo = &custom_logo;
+        } else if (custom_logo.width == 128) {
+            custom_logo.ptr = custom_128;
+            logo = &custom_logo;
+        } else {
+            printf("fb: unexpected logo dimensions %ux%u\n", custom_logo.width, custom_logo.height);
+        }
     }
 
     if (clear) {
@@ -406,18 +483,6 @@ void fb_init(bool clear)
         // Workaround for m1n1 stage 1 framebuffer UAF bug
         memset32(fb.ptr, 0, min(256, fb.size));
     }
-
-    console.margin.rows = 2;
-    console.margin.cols = 4;
-    console.cursor.col = 0;
-    console.cursor.row = 0;
-
-    console.cursor.max_row = (fb.height / console.font.height) - 2 * console.margin.rows;
-    console.cursor.max_col =
-        ((fb.width - logo->width) / 2) / console.font.width - 2 * console.margin.cols;
-
-    console.initialized = true;
-    console.active = false;
 
     fb_clear_console();
 
